@@ -19,10 +19,7 @@ import {
   parseProjectSettingsPageUrl,
   type ProjectSettingsSectionId,
 } from '@shared/internal-pages/urls'
-import {
-  registerInternalPageThemeBootstrap,
-  useInternalPageAppearanceBridge,
-} from '@renderer/lib/internal-pages/theme'
+import { registerInternalPageThemeBootstrap } from '@renderer/lib/internal-pages/theme'
 import { installRadiusCoreSurfaceBrowserShellShim } from '@renderer/features/radius-core-surfaces/browser-shell-shim'
 import { SentryErrorBoundary } from '@renderer/lib/observability/SentryErrorBoundary'
 import { useProjectGitPreferredEditor } from '@renderer/features/project-git/diff/hooks/use-project-git-preferred-editor'
@@ -586,7 +583,6 @@ function ScriptsSection({ settings, updateSettings }: { settings: ProjectSetting
 }
 
 function ProjectSettingsPage() {
-  useInternalPageAppearanceBridge()
   const preferredEditor = useProjectGitPreferredEditor()
   const payload = React.useMemo(readProjectSettingsPagePayload, [])
   const initialSection = payload?.section && PROJECT_SETTINGS_SECTION_IDS.includes(payload.section)

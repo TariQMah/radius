@@ -3,9 +3,6 @@ import React from 'react'
 import { createRoot } from 'react-dom/client'
 
 import { parseFileViewerPageUrl } from '@shared/internal-pages/urls'
-import {
-  useInternalPageAppearanceBridge,
-} from '@renderer/lib/internal-pages/theme'
 import { installRadiusCoreSurfaceBrowserShellShim } from '@renderer/features/radius-core-surfaces/browser-shell-shim'
 import { FileViewerPanel } from '@renderer/features/file-viewer/components/file-viewer-panel'
 import { SentryErrorBoundary } from '@renderer/lib/observability/SentryErrorBoundary'
@@ -15,7 +12,6 @@ initSentryRenderer()
 installRadiusCoreSurfaceBrowserShellShim()
 
 function FilesPage() {
-  useInternalPageAppearanceBridge()
   const payload = React.useMemo(() => parseFileViewerPageUrl(window.location.href), [])
 
   if (!payload) {
