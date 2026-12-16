@@ -3,6 +3,7 @@ import { WINDOW_SESSION_COMMAND, WINDOW_SESSION_CONNECT, WINDOW_SESSION_DISCONNE
   type WindowSessionTransport } from '@shared/browser-runtime/window-session'
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
 import { CHAT_VISUALIZATION_LOAD, CHAT_VISUALIZATION_SAVE_STATE, CHAT_VISUALIZATION_PREPARE_FRAME, CHAT_VISUALIZATION_RELEASE_FRAME, type ChatVisualizationApi } from '@shared/chat/visualization-contracts'
+import { CHAT_INSPECTOR_CHANNEL, type ChatInspectorRequest, type ChatInspectorSnapshot } from '@shared/chat/inspector'
 import {
   SENTRY_DIAGNOSTICS_CHANGED_EVENT,
   SENTRY_DIAGNOSTICS_GET_STATE_CHANNEL,
@@ -13,6 +14,7 @@ import { DURABLE_STATE_FLUSH_CHANNEL } from '@shared/storage/durable-state-flush
 import {
   DIALOG_PLAYGROUND_SHOW_CHANNEL,
   DIALOG_PLAYGROUND_CANCEL_CHANNEL,
+  type DialogPlaygroundHostApi,
   type DialogPlaygroundHostRequest,
   type DialogPlaygroundResult,
 } from '@shared/dialogs/playground'
@@ -26,6 +28,7 @@ import {
 } from '@sandbox-technologies/radius-cli/protocol'
 import { createPendingTabTearOutCache } from './pending-tab-tearout-cache'
 import { createPendingOpenUrlQueue } from './pending-open-url-queue'
+import { runNativeBrowserCurrentWindowOperation } from './native-browser-current-window'
 import type {
   BeginTearOutPreviewLiftRequest,
   BeginTearOutPreviewRequest,
@@ -146,6 +149,7 @@ import {
   type WarmNewtabPromotionRejectedPayload,
   type WarmNewtabStagePresentationSeedPayload,
 } from '@shared/tabs/warm-newtab-surface'
+import type { NewtabPresentationSeed } from '@shared/internal-pages/newtab-presentation-seed'
 import {
   WINDOW_CONTROLS_FULLSCREEN_STATE_CHANGED_CHANNEL,
   WINDOW_CONTROLS_GET_FULLSCREEN_STATE_CHANNEL,
@@ -161,6 +165,17 @@ import {
   type FindInPageShowRequest,
   type FindInPageUpdateRequest,
 } from '@shared/find-in-page/contracts'
+import {
+  SETTINGS_OPEN_CHANNEL,
+  SETTINGS_GET_PREFERENCES_CHANNEL,
+  SETTINGS_GET_PREFERENCES_SYNC_CHANNEL,
+  SETTINGS_UPDATE_PREFERENCES_CHANNEL,
+  SETTINGS_SET_DEFAULT_CHAT_MODEL_CHANNEL,
+  SETTINGS_RECORD_CHAT_RUNTIME_USE_CHANNEL,
+  SETTINGS_SET_DEFAULT_CHAT_EFFORT_CHANNEL,
+  SETTINGS_SET_DEFAULT_CHAT_PERMISSIONS_CHANNEL,
+  SETTINGS_PREFERENCES_UPDATED_EVENT,
+} from '@shared/settings/channels'
 import type { SettingsWindowShowOptions } from '@shared/settings/contracts'
 import {
   PRODUCT_ANALYTICS_CAPTURE_CHANNEL,
@@ -230,6 +245,8 @@ import {
 } from '@shared/security/contracts'
 import {
   TRANSLATION_SHOW_OFFER_CHANNEL,
+  TRANSLATION_SELECTION_RESULT_CHANNEL,
+  type TranslationSelectionResult,
   type TranslationShowOfferRequest,
   type TranslationShowOfferResponse,
 } from '@shared/translation/contracts'
@@ -394,6 +411,7 @@ import {
 import type { DownloadRecord } from '@shared/downloads/types'
 import {
   CHAT_AUTH_FALLBACK_EVENT,
+  BROWSER_SHELL_CLIPBOARD_READ_TEXT_CHANNEL,
   BROWSER_SHELL_CLIPBOARD_WRITE_TEXT_CHANNEL,
   BROWSER_SHELL_SAVE_TEXT_FILE_CHANNEL,
   CHAT_PERMISSION_REPLY_CHANNEL,
@@ -402,7 +420,6 @@ import {
   CHAT_QUESTION_RESOLVE_CHANNEL,
   CHAT_PICK_FILES_CHANNEL,
   CHAT_PICK_PROJECT_DIRECTORY_CHANNEL,
-  CHAT_PREWARM_CHANNEL,
   CHAT_BLOB_GET_CHANNEL,
   CHAT_TURN_CANCEL_CHANNEL,
   CHAT_CONVERSATION_CANCEL_CHANNEL,
@@ -442,8 +459,6 @@ import {
   type BrowserShellSaveTextFileRequest,
   type BrowserShellSaveTextFileResponse,
   type BrowserShellPickFilesResponse,
-  type BrowserShellChatPrewarmRequest,
-  type BrowserShellChatPrewarmResponse,
   type BrowserShellPickProjectDirectoryResponse,
   type BrowserShellChatConversationCancelRequest,
   type BrowserShellChatTurnCancelRequest,
@@ -528,6 +543,7 @@ import {
 import {
   WORKOS_AUTH_CHANGED_EVENT,
   WORKOS_AUTH_GET_SESSION_CHANNEL,
+  WORKOS_AUTH_RESTART_TO_RECOVER_CHANNEL,
   WORKOS_AUTH_OPEN_LEGAL_DOCUMENT_CHANNEL,
   WORKOS_AUTH_PASSWORD_SIGN_IN_CHANNEL,
   WORKOS_AUTH_PASSWORD_SIGN_UP_CHANNEL,
@@ -839,13 +855,11 @@ import {
 import {
   RECENTLY_CLOSED_TABS_CLEAR_CHANNEL,
   RECENTLY_CLOSED_ENTRIES_REMOVE_CHANNEL,
-  RECENTLY_CLOSED_ENTRIES_RESTORE_EVENT,
   RECENTLY_CLOSED_TAB_GROUPS_RECORD_CHANNEL,
   RECENTLY_CLOSED_TABS_LIST_CHANNEL,
   RECENTLY_CLOSED_TABS_RECORD_CHANNEL,
   RECENTLY_CLOSED_WINDOWS_RESTORE_CHANNEL,
   type BrowserShellRecentlyClosedEntryRemoveRequest,
-  type BrowserShellRecentlyClosedEntryRestoreEvent,
   type BrowserShellRecentlyClosedTabGroupRecordRequest,
   type BrowserShellRecentlyClosedTabRecordRequest,
   type BrowserShellRecentlyClosedTabsListRequest,
@@ -973,8 +987,29 @@ function onOpenChatFromHistory(callback: (request: ChatConversationOpenFromHisto
   }
 }
 
+interface TerminalReplayCursorEntry {
+  generation: number
+  ownerId?: string
+}
+
 const terminalEventSubscriptionCounts = new Map<string, number>()
 const terminalReplayCursors = new Map<string, number>()
+const terminalReplayCursorEntries = new Map<string, TerminalReplayCursorEntry>()
+let nextTerminalReplayCursorGeneration = 0
+
+function retireTerminalReplayCursor(
+  terminalId: string,
+  options: { generation?: number; maxGeneration?: number; ownerId?: string } = {},
+): boolean {
+  const entry = terminalReplayCursorEntries.get(terminalId)
+  if (!entry) return false
+  if (options.generation !== undefined && entry.generation !== options.generation) return false
+  if (options.maxGeneration !== undefined && entry.generation > options.maxGeneration) return false
+  if (options.ownerId !== undefined && entry.ownerId !== options.ownerId) return false
+  terminalReplayCursors.delete(terminalId)
+  terminalReplayCursorEntries.delete(terminalId)
+  return true
+}
 
 function retainTerminalEventSubscription(channel: string, replayCursor?: number): () => void {
   let released = false
@@ -997,6 +1032,118 @@ function retainTerminalEventSubscription(channel: string, replayCursor?: number)
       return
     }
     terminalEventSubscriptionCounts.set(channel, current - 1)
+  }
+}
+
+function createBrowserShellTerminalApi(): BrowserShellTerminalApi {
+  return {
+    start: async (request: BrowserShellTerminalStartRequest) => {
+      const generation = ++nextTerminalReplayCursorGeneration
+      const response = await ipcRenderer.invoke(
+        TERMINAL_START_CHANNEL,
+        request,
+      ) as BrowserShellTerminalStartResponse
+      if (response.success) {
+        const existing = terminalReplayCursorEntries.get(response.snapshot.id)
+        if (!existing || existing.generation <= generation) {
+          terminalReplayCursors.set(response.snapshot.id, response.replayCursor)
+          terminalReplayCursorEntries.set(response.snapshot.id, {
+            generation,
+            ownerId: request.ownerId,
+          })
+        }
+        return { ...response, replayCursorToken: generation }
+      }
+      return response
+    },
+    write: (request: BrowserShellTerminalWriteRequest) => {
+      return ipcRenderer.invoke(TERMINAL_WRITE_CHANNEL, request) as Promise<BrowserShellTerminalActionResponse>
+    },
+    resize: (request: BrowserShellTerminalResizeRequest) => {
+      return ipcRenderer.invoke(TERMINAL_RESIZE_CHANNEL, request) as Promise<BrowserShellTerminalActionResponse>
+    },
+    setOutputPaused: (request: BrowserShellTerminalOutputPausedRequest) =>
+      ipcRenderer.invoke(TERMINAL_OUTPUT_PAUSED_CHANNEL, request) as Promise<BrowserShellTerminalActionResponse>,
+    runProjectScript: (request: BrowserShellTerminalRunProjectScriptRequest) => {
+      return ipcRenderer.invoke(
+        TERMINAL_RUN_PROJECT_SCRIPT_CHANNEL,
+        request,
+      ) as Promise<BrowserShellTerminalActionResponse>
+    },
+    stop: async (request: BrowserShellTerminalStopRequest) => {
+      const stopGeneration = nextTerminalReplayCursorGeneration
+      retireTerminalReplayCursor(request.terminalId, {
+        maxGeneration: stopGeneration,
+        ownerId: request.ownerId,
+      })
+      const response = await ipcRenderer.invoke(
+        TERMINAL_STOP_CHANNEL,
+        request,
+      ) as BrowserShellTerminalActionResponse
+      if (response.success) {
+        retireTerminalReplayCursor(request.terminalId, {
+          maxGeneration: stopGeneration,
+          ownerId: request.ownerId,
+        })
+      }
+      return response
+    },
+    stopSession: async (request: BrowserShellTerminalStopSessionRequest) => {
+      const stopGeneration = nextTerminalReplayCursorGeneration
+      const response = await ipcRenderer.invoke(
+        TERMINAL_STOP_SESSION_CHANNEL,
+        request,
+      ) as BrowserShellTerminalActionResponse
+      if (response.success && response.snapshot?.id) {
+        retireTerminalReplayCursor(response.snapshot.id, {
+          maxGeneration: stopGeneration,
+          ownerId: request.ownerId,
+        })
+      }
+      return response
+    },
+    list: (request?: BrowserShellTerminalListRequest) => {
+      return ipcRenderer.invoke(TERMINAL_LIST_CHANNEL, request) as Promise<BrowserShellTerminalSnapshot[]>
+    },
+    onData: (
+      terminalId: string,
+      callback: (payload: BrowserShellTerminalDataEvent) => void,
+    ) => {
+      const channel = terminalDataChannel(terminalId)
+      const handler = (
+        _event: IpcRendererEvent,
+        payload: BrowserShellTerminalDataEvent,
+      ) => {
+        callback(payload)
+      }
+      ipcRenderer.on(channel, handler)
+      const replayCursor = terminalReplayCursors.get(terminalId)
+      const releaseSubscription = retainTerminalEventSubscription(channel, replayCursor)
+      terminalReplayCursors.delete(terminalId)
+      terminalReplayCursorEntries.delete(terminalId)
+      return () => {
+        ipcRenderer.removeListener(channel, handler)
+        releaseSubscription()
+      }
+    },
+    onState: (
+      terminalId: string,
+      callback: (snapshot: BrowserShellTerminalSnapshot) => void,
+    ) => {
+      const channel = terminalStateChannel(terminalId)
+      const handler = (_event: IpcRendererEvent, snapshot: BrowserShellTerminalSnapshot) => {
+        callback(snapshot)
+      }
+      ipcRenderer.on(channel, handler)
+      const releaseSubscription = retainTerminalEventSubscription(channel)
+      return () => {
+        ipcRenderer.removeListener(channel, handler)
+        releaseSubscription()
+      }
+    },
+    retireReplayCursor: (terminalId: string, token?: number, ownerId?: string) => {
+      retireTerminalReplayCursor(terminalId, { generation: token, ownerId })
+    },
   }
 }
 
@@ -1041,427 +1188,7 @@ function invokeNativeBrowserCurrentWindow(
   callback?: NativeBrowserTabsChangedCallback,
 ): unknown {
   return contextBridge.executeInMainWorld({
-    func: (operationName: string, requestValue: unknown, tabsChangedCallback?: (snapshot: unknown) => void) => {
-      type CurrentWindowTabGroup = {
-        id: number
-        groupId: number
-        windowId: number
-        collapsed: boolean
-        color: string
-        title?: string
-        shared: boolean
-        metadata?: unknown
-      }
-      type CurrentWindowTabState = {
-        id: number
-        audible?: boolean
-        autoDiscardable?: boolean
-        browserTabId?: number
-        browserWindowId?: number
-        discarded?: boolean
-        frozen?: boolean
-        groupId?: number
-        highlighted?: boolean
-        loading?: boolean
-        muted?: boolean
-        needsAttention?: boolean
-        openerTabId?: number
-        pinned?: boolean
-        title?: string
-        url?: string
-      }
-      type CurrentWindowTabHandle = CurrentWindowTabState & {
-        goBack: () => void
-        goForward: () => void
-        loadURL: (url: string) => Promise<void> | void
-        reload: (options?: { ignoreCache?: boolean }) => void
-        setAudioMuted?: (muted: boolean) => void
-        setAutoDiscardable?: (autoDiscardable: boolean) => boolean
-        setFrozen?: (frozen: boolean) => boolean
-        setHighlighted?: (highlighted: boolean) => boolean
-        stop: () => void
-      }
-      type CurrentWindowSnapshot = {
-        ids: number[]
-        states: CurrentWindowTabState[]
-        groups: CurrentWindowTabGroup[]
-      }
-      type CurrentWindowNamespace = {
-        closeTabs: (
-          tabs: ReadonlyArray<CurrentWindowTabHandle>,
-          options?: {
-            chromePhase?: 'wait-for-close' | 'fast-if-no-beforeunload'
-            snapshotMode?: 'full' | 'deferred'
-            cause?: { source?: string; label?: string }
-          },
-        ) => Promise<{ closedTabIds: number[]; blockedTabIds: number[] }>
-        duplicateTab: (source: CurrentWindowTabHandle) => CurrentWindowTabHandle
-        fromId: (
-          id: number,
-          options?: {
-            adopt?: boolean
-            assumeInCurrentWindow?: boolean
-            hydrate?: boolean
-            initialObservedState?: Partial<CurrentWindowTabState>
-            initialHydration?: 'full' | 'identity' | 'none'
-          },
-        ) => CurrentWindowTabHandle | null
-        getCurrentWindowSnapshot: () => CurrentWindowSnapshot
-        groupTabs: (
-          tabs: ReadonlyArray<CurrentWindowTabHandle>,
-          options?: {
-            groupId?: number
-            title?: string
-            color?: string
-            collapsed?: boolean
-          },
-        ) => number
-        moveTabGroup: (groupId: number, index: number) => CurrentWindowTabGroup
-        moveTabs: (
-          tabs: ReadonlyArray<CurrentWindowTabHandle>,
-          options: { placement: { index: number } },
-        ) => unknown
-        onCurrentWindowChanged: (
-          callback: (ids: number[], details: { revision: number; layoutRevision: number }) => void,
-        ) => () => void
-        setTabPinned: (tab: CurrentWindowTabHandle, pinned: boolean) => boolean
-        ungroupTabs: (tabs: ReadonlyArray<CurrentWindowTabHandle>) => boolean
-        updateTabGroup: (
-          groupId: number,
-          properties: { collapsed?: boolean; color?: string; title?: string },
-        ) => CurrentWindowTabGroup
-      }
-      type NativeBrowserMainWorldWindow = Window & {
-        webContents?: CurrentWindowNamespace
-        __browserShellNativeBrowserGroupKeys?: Map<string, number>
-      }
-
-      const root = window as NativeBrowserMainWorldWindow
-      const namespace = root.webContents
-      if (!namespace) throw new Error('nativeBrowser current-window tabs require page-world window.webContents')
-      if (!root.__browserShellNativeBrowserGroupKeys) {
-        root.__browserShellNativeBrowserGroupKeys = new Map<string, number>()
-      }
-      const groupKeys = root.__browserShellNativeBrowserGroupKeys
-
-      const record = (value: unknown): Record<string, unknown> => (
-        value && typeof value === 'object' ? value as Record<string, unknown> : {}
-      )
-      const numberValue = (value: unknown): number | null => {
-        if (typeof value === 'number' && Number.isFinite(value)) return value
-        if (typeof value === 'string' && value.trim()) {
-          const parsed = Number(value)
-          return Number.isFinite(parsed) ? parsed : null
-        }
-        return null
-      }
-      const stringValue = (value: unknown): string => (typeof value === 'string' ? value : '')
-      const numberList = (value: unknown): number[] => {
-        if (!Array.isArray(value)) return []
-        const ids: number[] = []
-        const seen = new Set<number>()
-        for (const item of value) {
-          const id = numberValue(item)
-          if (id === null || id <= 0 || seen.has(id)) continue
-          seen.add(id)
-          ids.push(id)
-        }
-        return ids
-      }
-      const tabIdFrom = (value: unknown): number => {
-        const request = record(value)
-        const tabId = numberValue(request.tabId ?? request.id)
-        if (tabId === null) throw new Error('nativeBrowser tab request requires a numeric tabId')
-        return tabId
-      }
-      const groupKeyFrom = (request: Record<string, unknown>): string => stringValue(request.groupKey).trim()
-      const rememberGroupKey = (request: Record<string, unknown>, groupId: number): void => {
-        const groupKey = groupKeyFrom(request)
-        if (!groupKey || !Number.isFinite(groupId) || groupId <= 0) return
-        groupKeys.set(groupKey, groupId)
-      }
-      const groupIdFrom = (request: Record<string, unknown>): number | null => {
-        const directGroupId = numberValue(request.groupId ?? request.id)
-        if (directGroupId !== null && directGroupId > 0) return directGroupId
-        const groupKey = groupKeyFrom(request)
-        return groupKey ? groupKeys.get(groupKey) ?? null : null
-      }
-      const groupOptionsFrom = (request: Record<string, unknown>) => {
-        const options: {
-          groupId?: number
-          title?: string
-          color?: string
-          collapsed?: boolean
-        } = {}
-        const groupId = groupIdFrom(request)
-        if (groupId !== null) options.groupId = groupId
-        if (typeof request.title === 'string') options.title = request.title
-        if (typeof request.color === 'string') options.color = request.color
-        if (typeof request.collapsed === 'boolean') options.collapsed = request.collapsed
-        return options
-      }
-      const groupPropertiesFrom = (request: Record<string, unknown>) => {
-        const properties: { collapsed?: boolean; color?: string; title?: string } = {}
-        if (typeof request.title === 'string') properties.title = request.title
-        if (typeof request.color === 'string') properties.color = request.color
-        if (typeof request.collapsed === 'boolean') properties.collapsed = request.collapsed
-        return properties
-      }
-      const browserTabIdFromState = (state: CurrentWindowTabState): number => (
-        typeof state.browserTabId === 'number' && Number.isFinite(state.browserTabId) && state.browserTabId > 0
-          ? state.browserTabId
-          : state.id
-      )
-      const findStateByBrowserTabId = (
-        snapshot: CurrentWindowSnapshot,
-        tabId: number,
-      ): CurrentWindowTabState | undefined => snapshot.states.find((state) => (
-        state.id === tabId ||
-        (typeof state.browserTabId === 'number' && state.browserTabId === tabId)
-      ))
-      const handleForBrowserTabId = (tabId: number): CurrentWindowTabHandle => {
-        const snapshot = namespace.getCurrentWindowSnapshot()
-        const state = findStateByBrowserTabId(snapshot, tabId)
-        if (state) {
-          const byWebContentsId = namespace.fromId(state.id, {
-            adopt: true,
-            assumeInCurrentWindow: true,
-            initialObservedState: state,
-          })
-          if (byWebContentsId) return byWebContentsId
-        }
-
-        const direct = namespace.fromId(tabId, {
-          adopt: true,
-          assumeInCurrentWindow: true,
-        })
-        if (direct) return direct
-
-        throw new Error(`nativeBrowser current-window tab not found: ${tabId}`)
-      }
-      const handlesForBrowserTabIds = (tabIds: number[]): CurrentWindowTabHandle[] => {
-        return tabIds.map((tabId) => handleForBrowserTabId(tabId))
-      }
-      const tabIdsForGroupId = (groupId: number): number[] => {
-        return namespace
-          .getCurrentWindowSnapshot()
-          .states
-          .filter((state) => state.groupId === groupId)
-          .map((state) => browserTabIdFromState(state))
-      }
-      const setHighlighted = (handle: CurrentWindowTabHandle, highlighted: boolean): boolean => {
-        if (typeof handle.setHighlighted !== 'function') {
-          throw new Error('nativeBrowser current-window tabs require ElectronWebContents.setHighlighted')
-        }
-        return handle.setHighlighted(highlighted)
-      }
-      const setMuted = (handle: CurrentWindowTabHandle, muted: boolean): void => {
-        if (typeof handle.setAudioMuted !== 'function') {
-          throw new Error('nativeBrowser current-window tabs require ElectronWebContents.setAudioMuted')
-        }
-        handle.setAudioMuted(muted)
-      }
-      const setFrozen = (handle: CurrentWindowTabHandle, frozen: boolean): boolean => {
-        if (typeof handle.setFrozen !== 'function') {
-          throw new Error('nativeBrowser current-window tabs require ElectronWebContents.setFrozen')
-        }
-        return handle.setFrozen(frozen)
-      }
-      const setAutoDiscardable = (handle: CurrentWindowTabHandle, autoDiscardable: boolean): boolean => {
-        if (typeof handle.setAutoDiscardable !== 'function') {
-          throw new Error('nativeBrowser current-window tabs require ElectronWebContents.setAutoDiscardable')
-        }
-        return handle.setAutoDiscardable(autoDiscardable)
-      }
-      const groupSnapshot = (
-        snapshot: CurrentWindowSnapshot,
-        group: CurrentWindowTabGroup,
-      ): NativeBrowserTabGroupSnapshot => ({
-        collapsed: group.collapsed,
-        color: group.color,
-        id: group.groupId,
-        shared: group.shared,
-        tabIds: snapshot.states
-          .filter((state) => state.groupId === group.groupId)
-          .map((state) => browserTabIdFromState(state)),
-        title: group.title ?? '',
-        windowId: group.windowId,
-      })
-      const tabSnapshotFromState = (
-        snapshot: CurrentWindowSnapshot,
-        state: CurrentWindowTabState,
-      ): NativeBrowserTabSnapshot => {
-        const active = state.highlighted === true
-        return {
-          active,
-          audible: state.audible === true,
-          autoDiscardable: state.autoDiscardable !== false,
-          browserSurfaceHosted: false,
-          crashed: false,
-          discarded: state.discarded === true,
-          focused: active,
-          frozen: state.frozen === true,
-          groupId: typeof state.groupId === 'number' ? state.groupId : -1,
-          highlighted: active,
-          id: browserTabIdFromState(state),
-          index: snapshot.ids.indexOf(state.id),
-          loading: state.loading === true,
-          muted: state.muted === true,
-          needsAttention: state.needsAttention === true,
-          openerTabId: typeof state.openerTabId === 'number' ? state.openerTabId : -1,
-          pinned: state.pinned === true,
-          selected: active,
-          title: typeof state.title === 'string' ? state.title : '',
-          url: typeof state.url === 'string' ? state.url : '',
-          webContentsId: state.id,
-          windowId: typeof state.browserWindowId === 'number' ? state.browserWindowId : 0,
-        }
-      }
-      const tabsSnapshot = (): NativeBrowserTabsSnapshot => {
-        const snapshot = namespace.getCurrentWindowSnapshot()
-        return {
-          groups: snapshot.groups.map((group) => groupSnapshot(snapshot, group)),
-          surfaceTabs: [],
-          tabs: snapshot.states.map((state) => tabSnapshotFromState(snapshot, state)),
-          windowId: snapshot.states.find((state) => typeof state.browserWindowId === 'number')?.browserWindowId ?? 0,
-        }
-      }
-      const tabSnapshot = (tabId: number): NativeBrowserTabSnapshot | null => {
-        const snapshot = namespace.getCurrentWindowSnapshot()
-        const state = findStateByBrowserTabId(snapshot, tabId)
-        return state ? tabSnapshotFromState(snapshot, state) : null
-      }
-      const tabGroupSnapshot = (groupId: number): NativeBrowserTabGroupSnapshot | null => {
-        const snapshot = namespace.getCurrentWindowSnapshot()
-        const group = snapshot.groups.find((candidate) => candidate.groupId === groupId || candidate.id === groupId)
-        return group ? groupSnapshot(snapshot, group) : null
-      }
-
-      const request = record(requestValue)
-      switch (operationName) {
-        case 'getTabsSnapshot':
-          return tabsSnapshot()
-        case 'subscribeTabsChanged':
-          if (typeof tabsChangedCallback !== 'function') {
-            throw new Error('nativeBrowser.onTabsChanged requires a callback')
-          }
-          return namespace.onCurrentWindowChanged(() => tabsChangedCallback(tabsSnapshot()))
-        case 'setActive': {
-          const tabId = tabIdFrom(request)
-          const activated = setHighlighted(handleForBrowserTabId(tabId), true)
-          return activated === false ? null : tabSnapshot(tabId)
-        }
-        case 'setPinned': {
-          const tabId = tabIdFrom(request)
-          namespace.setTabPinned(handleForBrowserTabId(tabId), Boolean(request.value))
-          return tabSnapshot(tabId)
-        }
-        case 'setMuted': {
-          const tabId = tabIdFrom(request)
-          setMuted(handleForBrowserTabId(tabId), Boolean(request.value))
-          return tabSnapshot(tabId)
-        }
-        case 'setHighlighted': {
-          const tabId = tabIdFrom(request)
-          setHighlighted(handleForBrowserTabId(tabId), Boolean(request.value))
-          return tabSnapshot(tabId)
-        }
-        case 'setFrozen': {
-          const tabId = tabIdFrom(request)
-          setFrozen(handleForBrowserTabId(tabId), Boolean(request.value))
-          return tabSnapshot(tabId)
-        }
-        case 'setAutoDiscardable': {
-          const tabId = tabIdFrom(request)
-          setAutoDiscardable(handleForBrowserTabId(tabId), Boolean(request.value))
-          return tabSnapshot(tabId)
-        }
-        case 'move': {
-          const tabId = tabIdFrom(request)
-          const index = numberValue(request.index)
-          if (index === null) throw new Error('nativeBrowser.move requires a numeric index')
-          namespace.moveTabs([handleForBrowserTabId(tabId)], { placement: { index } })
-          return tabSnapshot(tabId)
-        }
-        case 'close': {
-          const tabId = tabIdFrom(request)
-          const handle = handleForBrowserTabId(tabId)
-          return namespace.closeTabs([handle], {
-            chromePhase: 'fast-if-no-beforeunload',
-            snapshotMode: 'full',
-            cause: { source: 'radius', label: 'browserShell.nativeBrowser.close' },
-          }).then((result) => (
-            result.closedTabIds.includes(handle.id) &&
-            !result.blockedTabIds.includes(handle.id)
-          ))
-        }
-        case 'duplicate': {
-          const duplicated = namespace.duplicateTab(handleForBrowserTabId(tabIdFrom(request)))
-          return tabSnapshot(browserTabIdFromState(duplicated))
-        }
-        case 'navigate': {
-          const tabId = tabIdFrom(request)
-          return Promise.resolve(handleForBrowserTabId(tabId).loadURL(String(request.url)))
-            .then(() => tabSnapshot(tabId))
-        }
-        case 'reload': {
-          const tabId = tabIdFrom(request)
-          handleForBrowserTabId(tabId).reload({ ignoreCache: Boolean(request.bypassCache) })
-          return tabSnapshot(tabId)
-        }
-        case 'goBack': {
-          const tabId = tabIdFrom(request)
-          handleForBrowserTabId(tabId).goBack()
-          return tabSnapshot(tabId)
-        }
-        case 'goForward': {
-          const tabId = tabIdFrom(request)
-          handleForBrowserTabId(tabId).goForward()
-          return tabSnapshot(tabId)
-        }
-        case 'stop': {
-          const tabId = tabIdFrom(request)
-          handleForBrowserTabId(tabId).stop()
-          return tabSnapshot(tabId)
-        }
-        case 'groupTabs': {
-          const tabIds = numberList(request.tabIds)
-          if (!tabIds.length) return null
-          const groupId = namespace.groupTabs(
-            handlesForBrowserTabIds(tabIds),
-            groupOptionsFrom(request),
-          )
-          rememberGroupKey(request, groupId)
-          return tabGroupSnapshot(groupId)
-        }
-        case 'ungroupTabs': {
-          const groupId = groupIdFrom(request)
-          const tabIds = numberList(request.tabIds)
-          const ungroupTabIds = tabIds.length || groupId === null
-            ? tabIds
-            : tabIdsForGroupId(groupId)
-          if (!ungroupTabIds.length) return true
-          return namespace.ungroupTabs(handlesForBrowserTabIds(ungroupTabIds))
-        }
-        case 'updateGroup': {
-          const groupId = groupIdFrom(request)
-          if (groupId === null) return null
-          const group = namespace.updateTabGroup(groupId, groupPropertiesFrom(request))
-          rememberGroupKey(request, group.groupId)
-          return tabGroupSnapshot(group.groupId)
-        }
-        case 'moveGroup': {
-          const groupId = groupIdFrom(request)
-          const index = numberValue(request.index)
-          if (groupId === null || index === null) return null
-          const group = namespace.moveTabGroup(groupId, index)
-          rememberGroupKey(request, group.groupId)
-          return tabGroupSnapshot(group.groupId)
-        }
-        default:
-          throw new Error(`Unsupported nativeBrowser current-window operation: ${operationName}`)
-      }
-    },
+    func: runNativeBrowserCurrentWindowOperation,
     args: [operation, request, callback],
   })
 }
@@ -1500,24 +1227,30 @@ const captureProductAnalyticsEvent: ProductAnalyticsCapture = (
   ipcRenderer.send(PRODUCT_ANALYTICS_CAPTURE_CHANNEL, event, properties)
 }
 
+// Annotated (not `satisfies`) so the invoke results take the contract's return
+// types instead of `Promise<any>`.
+const windowSessionApi: WindowSessionTransport = {
+  connect: token => ipcRenderer.invoke(WINDOW_SESSION_CONNECT, token),
+  disconnect: token => ipcRenderer.invoke(WINDOW_SESSION_DISCONNECT, token),
+  command: (token, command) => ipcRenderer.invoke(WINDOW_SESSION_COMMAND, token, command),
+  subscribe: listener => {
+    const receive = (_event: IpcRendererEvent, value: Parameters<typeof listener>[0]) => listener(value)
+    ipcRenderer.on(WINDOW_SESSION_EVENT, receive)
+    return () => { ipcRenderer.removeListener(WINDOW_SESSION_EVENT, receive) }
+  },
+}
+
+const visualizationsApi: ChatVisualizationApi = {
+  load: (request) => ipcRenderer.invoke(CHAT_VISUALIZATION_LOAD, request),
+  saveState: (request) => ipcRenderer.invoke(CHAT_VISUALIZATION_SAVE_STATE, request),
+  prepareFrame: (request) => ipcRenderer.invoke(CHAT_VISUALIZATION_PREPARE_FRAME, request),
+  releaseFrame: (request) => ipcRenderer.invoke(CHAT_VISUALIZATION_RELEASE_FRAME, request),
+}
+
 export const browserShell = {
-  windowSession: {
-    connect: token => ipcRenderer.invoke(WINDOW_SESSION_CONNECT, token),
-    disconnect: token => ipcRenderer.invoke(WINDOW_SESSION_DISCONNECT, token),
-    command: (token, command) => ipcRenderer.invoke(WINDOW_SESSION_COMMAND, token, command),
-    subscribe: listener => {
-      const receive = (_event: IpcRendererEvent, value: Parameters<typeof listener>[0]) => listener(value)
-      ipcRenderer.on(WINDOW_SESSION_EVENT, receive)
-      return () => { ipcRenderer.removeListener(WINDOW_SESSION_EVENT, receive) }
-    },
-  } satisfies WindowSessionTransport,
+  windowSession: windowSessionApi,
   rampartPreview: createRampartPreviewBridge(),
-  visualizations: {
-    load: (request) => ipcRenderer.invoke(CHAT_VISUALIZATION_LOAD, request),
-    saveState: (request) => ipcRenderer.invoke(CHAT_VISUALIZATION_SAVE_STATE, request),
-    prepareFrame: (request) => ipcRenderer.invoke(CHAT_VISUALIZATION_PREPARE_FRAME, request),
-    releaseFrame: (request) => ipcRenderer.invoke(CHAT_VISUALIZATION_RELEASE_FRAME, request),
-  } satisfies ChatVisualizationApi,
+  visualizations: visualizationsApi,
   automation: {
     onRequest: (callback: (request: RadiusAutomationRendererRequest) => void) => {
       const listener = (_event: IpcRendererEvent, request: RadiusAutomationRendererRequest) => {
@@ -1768,15 +1501,6 @@ export const browserShell = {
       ipcRenderer.removeListener(NEW_TAB_ADDRESS_BAR_FOCUS_REQUEST_CHANNEL, handler)
     }
   },
-  onRestoreRecentlyClosedEntry: (callback: (event: BrowserShellRecentlyClosedEntryRestoreEvent) => void) => {
-    const handler = (_event: IpcRendererEvent, payload: BrowserShellRecentlyClosedEntryRestoreEvent) => {
-      callback(payload)
-    }
-    ipcRenderer.on(RECENTLY_CLOSED_ENTRIES_RESTORE_EVENT, handler)
-    return () => {
-      ipcRenderer.removeListener(RECENTLY_CLOSED_ENTRIES_RESTORE_EVENT, handler)
-    }
-  },
   getKeybindingsSnapshot: () => {
     return ipcRenderer.invoke(BROWSER_KEYBINDINGS_GET_SNAPSHOT_CHANNEL) as Promise<BrowserKeybindingsSnapshot>
   },
@@ -1892,7 +1616,7 @@ export const browserShell = {
   },
 
   openSettings: (options?: SettingsWindowShowOptions) => {
-    return ipcRenderer.invoke('browser-shell:settings:open', options) as Promise<void>
+    return ipcRenderer.invoke(SETTINGS_OPEN_CHANNEL, options) as Promise<void>
   },
   getDefaultBrowserStatus: () => {
     return ipcRenderer.invoke(DEFAULT_BROWSER_GET_STATUS_CHANNEL) as Promise<DefaultBrowserStatus>
@@ -1964,7 +1688,7 @@ export const browserShell = {
     return ipcRenderer.invoke(DEVTOOLS_CLOSE_WINDOW_CHANNEL, request) as Promise<boolean>
   },
   getSettingsPreferences: () => {
-    return ipcRenderer.invoke('browser-shell:settings:get-preferences') as Promise<Record<string, unknown>>
+    return ipcRenderer.invoke(SETTINGS_GET_PREFERENCES_CHANNEL) as Promise<Record<string, unknown>>
   },
   // Boot-time synchronous read so the first render resolves composer
   // identity from real declared defaults instead of hardcoded fallbacks
@@ -1972,25 +1696,25 @@ export const browserShell = {
   // the payload.
   getSettingsPreferencesSync: () => {
     return ipcRenderer.sendSync(
-      'browser-shell:settings:get-preferences-sync',
+      SETTINGS_GET_PREFERENCES_SYNC_CHANNEL,
     ) as Record<string, unknown> | null
   },
   updateSettingsPreferences: (updates: Record<string, unknown>) => {
-    return ipcRenderer.invoke('browser-shell:settings:update-preferences', updates) as Promise<Record<string, unknown>>
+    return ipcRenderer.invoke(SETTINGS_UPDATE_PREFERENCES_CHANNEL, updates) as Promise<Record<string, unknown>>
   },
   setDefaultChatModel: (model: string) => {
-    return ipcRenderer.invoke('browser-shell:settings:set-default-chat-model', model) as Promise<Record<string, unknown>>
+    return ipcRenderer.invoke(SETTINGS_SET_DEFAULT_CHAT_MODEL_CHANNEL, model) as Promise<Record<string, unknown>>
   },
   /** Remember an explicit composer pick as the seed for the next new chat in that project (or outside projects). */
   recordChatRuntimeUse: (payload: { projectPath: string | null; selection: ChatLastUsedRuntime }) => {
-    return ipcRenderer.invoke('browser-shell:settings:record-chat-runtime-use', payload) as Promise<Record<string, unknown>>
+    return ipcRenderer.invoke(SETTINGS_RECORD_CHAT_RUNTIME_USE_CHANNEL, payload) as Promise<Record<string, unknown>>
   },
   setDefaultChatEffort: (effort: PiCodexIntelligenceLevel) => {
-    return ipcRenderer.invoke('browser-shell:settings:set-default-chat-effort', effort) as Promise<Record<string, unknown>>
+    return ipcRenderer.invoke(SETTINGS_SET_DEFAULT_CHAT_EFFORT_CHANNEL, effort) as Promise<Record<string, unknown>>
   },
   setDefaultChatPermissions: (permissionMode: BrowserShellPermissionMode) => {
     return ipcRenderer.invoke(
-      'browser-shell:settings:set-default-chat-permissions',
+      SETTINGS_SET_DEFAULT_CHAT_PERMISSIONS_CHANNEL,
       permissionMode,
     ) as Promise<Record<string, unknown>>
   },
@@ -2016,9 +1740,9 @@ export const browserShell = {
     const handler = (_event: IpcRendererEvent, preferences: Record<string, unknown>) => {
       callback(preferences)
     }
-    ipcRenderer.on('settings-preferences-updated', handler)
+    ipcRenderer.on(SETTINGS_PREFERENCES_UPDATED_EVENT, handler)
     return () => {
-      ipcRenderer.removeListener('settings-preferences-updated', handler)
+      ipcRenderer.removeListener(SETTINGS_PREFERENCES_UPDATED_EVENT, handler)
     }
   },
   showAuthDialog: (request: BrowserShellAuthDialogRequest) => {
@@ -2027,7 +1751,7 @@ export const browserShell = {
   dialogPlayground: {
     show: (request: DialogPlaygroundHostRequest) => ipcRenderer.invoke(DIALOG_PLAYGROUND_SHOW_CHANNEL, request) as Promise<DialogPlaygroundResult>,
     cancel: (request: { ownerBrowserTabId: number }) => ipcRenderer.invoke(DIALOG_PLAYGROUND_CANCEL_CHANNEL, request) as Promise<boolean>,
-  },
+  } satisfies DialogPlaygroundHostApi,
   showJavaScriptDialog: (request: BrowserShellJavaScriptDialogRequest) => {
     return ipcRenderer.invoke(
       JAVASCRIPT_DIALOG_SHOW_CHANNEL,
@@ -2102,6 +1826,9 @@ export const browserShell = {
       TRANSLATION_SHOW_OFFER_CHANNEL,
       request,
     ) as Promise<TranslationShowOfferResponse>
+  },
+  showTranslationSelectionResult: (result: TranslationSelectionResult) => {
+    return ipcRenderer.invoke(TRANSLATION_SELECTION_RESULT_CHANNEL, result) as Promise<void>
   },
   nativeBrowser: {
     getTabsSnapshot: async () => {
@@ -2922,6 +2649,10 @@ export const browserShell = {
     signOut: () => {
       return ipcRenderer.invoke(WORKOS_AUTH_SIGN_OUT_CHANNEL) as Promise<BrowserShellWorkOSAuthActionResult>
     },
+    /** Restart Radius so macOS hands back the keychain key. False if main declined. */
+    restartToRecover: () => {
+      return ipcRenderer.invoke(WORKOS_AUTH_RESTART_TO_RECOVER_CHANNEL) as Promise<boolean>
+    },
     onChanged: (callback: (session: BrowserShellWorkOSAuthSession) => void) => {
       const handler = (_event: IpcRendererEvent, session: BrowserShellWorkOSAuthSession) => {
         callback(session)
@@ -2950,7 +2681,7 @@ export const browserShell = {
   },
 
   readClipboardText: () => {
-    return ipcRenderer.invoke('browser-shell:clipboard:read-text') as Promise<string>
+    return ipcRenderer.invoke(BROWSER_SHELL_CLIPBOARD_READ_TEXT_CHANNEL) as Promise<string>
   },
   writeClipboardText: (text: string) => {
     return ipcRenderer.invoke(BROWSER_SHELL_CLIPBOARD_WRITE_TEXT_CHANNEL, text) as Promise<boolean>
@@ -3045,6 +2776,7 @@ export const browserShell = {
   chatSubagentsGet: (request: BrowserShellChatSubagentsGetRequest) => {
     return ipcRenderer.invoke(CHAT_SUBAGENTS_GET_CHANNEL, request) as Promise<SubagentsResponse>
   },
+  chatInspector: (request: ChatInspectorRequest) => ipcRenderer.invoke(CHAT_INSPECTOR_CHANNEL, request) as Promise<ChatInspectorSnapshot>,
   chatSubagentMessageSend: ((request) => ipcRenderer.invoke(CHAT_SUBAGENT_MESSAGE_SEND_CHANNEL, request)) as SendSubagentMessage,
   chatBackgroundTasksGet: (request: BrowserShellChatBackgroundTasksGetRequest) => {
     return ipcRenderer.invoke(CHAT_BACKGROUND_TASKS_GET_CHANNEL, request) as Promise<BrowserShellChatBackgroundTasksGetResponse>
@@ -3063,9 +2795,6 @@ export const browserShell = {
   },
   chatTurnSteer: (request: BrowserShellChatTurnSteerRequest) => {
     return ipcRenderer.invoke(CHAT_TURN_STEER_CHANNEL, request) as Promise<BrowserShellChatTurnSteerResponse>
-  },
-  chatPrewarm: (request: BrowserShellChatPrewarmRequest) => {
-    return ipcRenderer.invoke(CHAT_PREWARM_CHANNEL, request) as Promise<BrowserShellChatPrewarmResponse>
   },
   pickAgentProjectDirectory: () => {
     return ipcRenderer.invoke(CHAT_PICK_PROJECT_DIRECTORY_CHANNEL) as Promise<BrowserShellPickProjectDirectoryResponse>
@@ -3318,76 +3047,7 @@ export const browserShell = {
       }
     },
   },
-  terminal: ({
-    start: async (request: BrowserShellTerminalStartRequest) => {
-      const response = await ipcRenderer.invoke(
-        TERMINAL_START_CHANNEL,
-        request,
-      ) as BrowserShellTerminalStartResponse
-      if (response.success) {
-        terminalReplayCursors.set(response.snapshot.id, response.replayCursor)
-      }
-      return response
-    },
-    write: (request: BrowserShellTerminalWriteRequest) => {
-      return ipcRenderer.invoke(TERMINAL_WRITE_CHANNEL, request) as Promise<BrowserShellTerminalActionResponse>
-    },
-    resize: (request: BrowserShellTerminalResizeRequest) => {
-      return ipcRenderer.invoke(TERMINAL_RESIZE_CHANNEL, request) as Promise<BrowserShellTerminalActionResponse>
-    },
-    setOutputPaused: (request: BrowserShellTerminalOutputPausedRequest) =>
-      ipcRenderer.invoke(TERMINAL_OUTPUT_PAUSED_CHANNEL,request) as Promise<BrowserShellTerminalActionResponse>,
-    runProjectScript: (request: BrowserShellTerminalRunProjectScriptRequest) => {
-      return ipcRenderer.invoke(
-        TERMINAL_RUN_PROJECT_SCRIPT_CHANNEL,
-        request,
-      ) as Promise<BrowserShellTerminalActionResponse>
-    },
-    stop: (request: BrowserShellTerminalStopRequest) => {
-      return ipcRenderer.invoke(TERMINAL_STOP_CHANNEL, request) as Promise<BrowserShellTerminalActionResponse>
-    },
-    stopSession: (request: BrowserShellTerminalStopSessionRequest) => {
-      return ipcRenderer.invoke(TERMINAL_STOP_SESSION_CHANNEL, request) as Promise<BrowserShellTerminalActionResponse>
-    },
-    list: (request?: BrowserShellTerminalListRequest) => {
-      return ipcRenderer.invoke(TERMINAL_LIST_CHANNEL, request) as Promise<BrowserShellTerminalSnapshot[]>
-    },
-    onData: (
-      terminalId: string,
-      callback: (payload: BrowserShellTerminalDataEvent) => void,
-    ) => {
-      const channel = terminalDataChannel(terminalId)
-      const handler = (
-        _event: IpcRendererEvent,
-        payload: BrowserShellTerminalDataEvent,
-      ) => {
-        callback(payload)
-      }
-      ipcRenderer.on(channel, handler)
-      const replayCursor = terminalReplayCursors.get(terminalId)
-      const releaseSubscription = retainTerminalEventSubscription(channel, replayCursor)
-      terminalReplayCursors.delete(terminalId)
-      return () => {
-        ipcRenderer.removeListener(channel, handler)
-        releaseSubscription()
-      }
-    },
-    onState: (
-      terminalId: string,
-      callback: (snapshot: BrowserShellTerminalSnapshot) => void,
-    ) => {
-      const channel = terminalStateChannel(terminalId)
-      const handler = (_event: IpcRendererEvent, snapshot: BrowserShellTerminalSnapshot) => {
-        callback(snapshot)
-      }
-      ipcRenderer.on(channel, handler)
-      const releaseSubscription = retainTerminalEventSubscription(channel)
-      return () => {
-        ipcRenderer.removeListener(channel, handler)
-        releaseSubscription()
-      }
-    },
-  } satisfies BrowserShellTerminalApi),
+  terminal: createBrowserShellTerminalApi(),
   /** Reply to a permission prompt and wait for the owning harness to accept it. */
   chatPermissionReply: (payload: BrowserShellPermissionReplyPayload) => {
     return ipcRenderer.invoke(

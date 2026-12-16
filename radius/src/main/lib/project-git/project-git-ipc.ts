@@ -53,14 +53,15 @@ import {
   createAndCheckoutProjectBranch,
   getProjectGitBranchDiff,
   getProjectGitStatus,
-  openProjectGitFile,
 } from './project-git.ts'
+import { openProjectGitFile } from './open-project-git-file-native.ts'
 import { readBranchDiffFile, readBranchDiffFiles } from './branch-diff.ts'
 import {
   cancelBranchDiffInBackground,
   enumerateBranchDiffInBackground,
   summarizeBranchDiffPathsInBackground,
 } from './project-git-background.ts'
+import { childTurnDiffDataSource } from '../chat/subagent-turn-diff'
 import { enumerateTurnDiff, readTurnDiffFiles, type TurnDiffDataSource } from './turn-diff.ts'
 import {
   onProjectGitChanged,
@@ -70,7 +71,9 @@ import {
 import { appendUtf8File } from '../encoding/safe-utf8.ts'
 import { projectGitHeightTraceFile } from './height-trace-file.ts'
 
-async function turnDiffDataSource(): Promise<TurnDiffDataSource> {
+async function turnDiffDataSource(request: ProjectGitTurnDiffEnumerateRequest): Promise<TurnDiffDataSource> {
+  const child = childTurnDiffDataSource(request?.conversationId, request?.turnId)
+  if (child) return child
   const chatTurnService = await getChatTurnService()
   return {
     getConversationIdForTurn: (turnId) => chatTurnService.getConversationIdForTurn(turnId),
@@ -188,7 +191,7 @@ export function registerProjectGitHandlers(ipcMain: Pick<IpcMain, 'handle' | 'on
         request?.projectPath ?? '',
         request?.conversationId ?? '',
         request?.turnId ?? '',
-        await turnDiffDataSource(),
+        await turnDiffDataSource(request),
       ),
   )
   ipcMain.handle(
@@ -199,7 +202,7 @@ export function registerProjectGitHandlers(ipcMain: Pick<IpcMain, 'handle' | 'on
         request?.conversationId ?? '',
         request?.turnId ?? '',
         Array.isArray(request?.files) ? request.files : [],
-        await turnDiffDataSource(),
+        await turnDiffDataSource(request),
       ),
   )
   ipcMain.handle(

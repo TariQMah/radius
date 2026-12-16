@@ -8,6 +8,7 @@ import type { NewtabPresentationSeed } from '@shared/internal-pages/newtab-prese
 import type { PiCodexIntelligenceLevel } from '@shared/pi/codex-runtime-settings'
 import type { DialogPlaygroundRequest, DialogPlaygroundResult } from '@shared/dialogs/playground'
 import type { ChatVisualizationApi } from '@shared/chat/visualization-contracts'
+import type { ChatInspectorApi } from '@shared/chat/inspector'
 
 declare module '*?worker&url' {
   const workerUrl: string
@@ -138,6 +139,7 @@ import type {
 import type {
   TranslationShowOfferRequest,
   TranslationShowOfferResponse,
+  TranslationSelectionResult,
 } from '@shared/translation/contracts'
 import type {
   BookmarkAddressDialogShowRequest,
@@ -254,8 +256,6 @@ import type {
   BrowserShellChatAuthFallbackPayload,
   BrowserShellChatConversationTitleUpdatedPayload,
   BrowserShellChatEndPayload,
-  BrowserShellChatPrewarmRequest,
-  BrowserShellChatPrewarmResponse,
   BrowserShellPermissionMode,
   BrowserShellPermissionReplyPayload,
   BrowserShellPermissionReplyResponse,
@@ -492,7 +492,6 @@ import type {
 import type { BrowserShellTabSessionSnapshot } from '@shared/tabs/tab-session'
 import type {
   BrowserShellRecentlyClosedEntryRemoveRequest,
-  BrowserShellRecentlyClosedEntryRestoreEvent,
   BrowserShellRecentlyClosedTabEntry,
   BrowserShellRecentlyClosedTabGroupEntry,
   BrowserShellRecentlyClosedTabGroupRecordRequest,
@@ -1187,6 +1186,7 @@ declare global {
   }
 
   interface ElectronWebContents extends EventTarget {
+    capturePage(rect?: { x: number; y: number; width: number; height: number }, options?: { thumbnailSize?: { width: number; height: number } }): Promise<Uint8Array | null>
     readonly id: number
     readonly browserTabId?: number
     readonly browserWindowId?: number
@@ -1726,7 +1726,6 @@ declare global {
       deferredLoadOnlyIfHighlighted?: boolean
       detached?: boolean
       initiallyHidden?: boolean
-      readAnythingSource?: BrowserShellElectronWebContentsRef
       muted?: boolean
       audioSuppressedUntilPresented?: boolean
       metadata?: unknown
@@ -2251,9 +2250,6 @@ declare global {
       onNewTabAddressBarFocusRequested?: (
         callback: (payload: import('@shared/tabs/new-tab-focus').NewTabAddressBarFocusRequest) => void,
       ) => () => void
-      onRestoreRecentlyClosedEntry: (
-        callback: (event: BrowserShellRecentlyClosedEntryRestoreEvent) => void,
-      ) => () => void
       getKeybindingsSnapshot: () => Promise<BrowserKeybindingsSnapshot>
       setKeybinding: (commandId: BrowserShortcutId, accelerator: string | null) => Promise<BrowserKeybindingsSnapshot>
       resetKeybinding: (commandId: BrowserShortcutId) => Promise<BrowserKeybindingsSnapshot>
@@ -2334,7 +2330,9 @@ declare global {
         request: BrowserShellAuthDialogRequest,
       ) => Promise<BrowserShellAuthDialogResponse>
       dialogPlayground: {
-        // The internal-page shim supplies ownership through the trusted host.
+        // Merged view of two surfaces: the host preload requires the owner tab
+        // (DialogPlaygroundHostApi); the playground page omits it and the trusted
+        // host adds it (DialogPlaygroundPageApi). Both live in @shared/dialogs/playground.
         show: (request: DialogPlaygroundRequest & { ownerBrowserTabId?: number }) => Promise<DialogPlaygroundResult>
         cancel: (request?: { ownerBrowserTabId: number }) => Promise<boolean>
       }
@@ -2369,6 +2367,7 @@ declare global {
       showTranslationOffer: (
         request: TranslationShowOfferRequest,
       ) => Promise<TranslationShowOfferResponse>
+      showTranslationSelectionResult: (result: TranslationSelectionResult) => Promise<void>
       nativeBrowser: {
         getTabsSnapshot: () => Promise<NativeBrowserTabsSnapshot>
         onTabsChanged: (callback: (snapshot: NativeBrowserTabsSnapshot) => void) => () => void
@@ -2740,6 +2739,8 @@ declare global {
       }
 
       agentHarness: {
+        /** Host shell only; the eval task recorder calls it over CDP. Not forwarded to internal pages. */
+        getRecordingTransport: () => Promise<import('@shared/browser-harness/agent-harness-contracts').AgentHarnessRecordingTransport>
         createBrowserHarnessSession: (
           request?: AgentHarnessCreateSessionRequest,
         ) => Promise<AgentHarnessCreateSessionResponse>
@@ -2769,6 +2770,7 @@ declare global {
         passwordSignUp: (request: BrowserShellWorkOSAuthPasswordRequest) => Promise<BrowserShellWorkOSAuthPasswordResult>
         verifyEmail: (request: BrowserShellWorkOSAuthVerifyEmailRequest) => Promise<BrowserShellWorkOSAuthPasswordResult>
         signOut: () => Promise<BrowserShellWorkOSAuthActionResult>
+        restartToRecover: () => Promise<boolean>
         onChanged: (callback: (session: BrowserShellWorkOSAuthSession) => void) => () => void
       }
       isAgentHarnessEnabled: boolean
@@ -2814,6 +2816,7 @@ declare global {
       chatTurnResumeAdvice: (request: BrowserShellChatResumeAdviceRequest) => Promise<BrowserShellChatResumeAdviceResponse>
       chatResumeWarningDismiss: (request: BrowserShellChatResumeWarningDismissRequest) => Promise<BrowserShellChatResumeWarningDismissResponse>
       chatSubagentsGet: (request: BrowserShellChatSubagentsGetRequest) => Promise<SubagentsResponse>
+      chatInspector: ChatInspectorApi
       chatSubagentMessageSend: SendSubagentMessage
       chatBackgroundTasksGet: (request: BrowserShellChatBackgroundTasksGetRequest) => Promise<BrowserShellChatBackgroundTasksGetResponse>
       chatBackgroundTaskStop: (request: BrowserShellChatBackgroundTaskStopRequest) => Promise<BrowserShellChatBackgroundTaskStopResponse>
@@ -2821,7 +2824,6 @@ declare global {
       chatTurnCancel: (request: BrowserShellChatTurnCancelRequest) => void
       chatConversationCancel: (request: BrowserShellChatConversationCancelRequest) => void
       chatTurnSteer: (request: BrowserShellChatTurnSteerRequest) => Promise<BrowserShellChatTurnSteerResponse>
-      chatPrewarm: (request: BrowserShellChatPrewarmRequest) => Promise<BrowserShellChatPrewarmResponse>
       pickAgentProjectDirectory: () => Promise<BrowserShellPickProjectDirectoryResponse>
       /** Asks where a new project is: a folder on this Mac, or on one of the person's other Macs. */
       chooseProject: () => Promise<import('@shared/workspaces/add-project').BrowserShellChooseProjectResponse>

@@ -50,6 +50,10 @@ function logDiffsPageDebug(event: string, details: Record<string, unknown> = {})
   })
 }
 
+function setDiffPageTitle(title: string) {
+  document.title = title
+}
+
 function DiffsPage() {
   useInternalPageAppearanceBridge()
   const initialPayload = React.useMemo(() => parseProjectGitDiffPageUrl(window.location.href), [])
@@ -168,7 +172,7 @@ function DiffsPage() {
     })
   }, [payload])
   const handleSelectionChange = React.useCallback((selection: { mode: 'branch' | 'staged' | 'unstaged' | 'last-turn'; baseBranch: string | null }) => {
-    if (!payload || payload.turnId) return
+    if (!payload) return
     const nextUrl = buildRadiusCoreProjectGitDiffPageUrl({
       ...payload,
       mode: selection.mode === 'last-turn' ? null : selection.mode,
@@ -197,6 +201,7 @@ function DiffsPage() {
         conversationId={payload.conversationId}
         turnId={payload.turnId}
         turnFiles={turnFiles}
+        onTitleChange={setDiffPageTitle}
         onSelectionChange={handleSelectionChange}
       />
     </section>

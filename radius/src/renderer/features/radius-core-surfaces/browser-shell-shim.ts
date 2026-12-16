@@ -7,7 +7,7 @@ import {
   BROWSER_SHORTCUT_TRIGGER_CHANNEL,
   type BrowserShortcutTriggerEvent,
 } from '@shared/shortcuts/contracts'
-import type { DialogPlaygroundRequest, DialogPlaygroundResult } from '@shared/dialogs/playground'
+import type { DialogPlaygroundPageApi, DialogPlaygroundRequest, DialogPlaygroundResult } from '@shared/dialogs/playground'
 import type { BrowserShellWorktreeSetupRequest, BrowserShellWorktreeSetupResponse } from '@shared/worktrees/contracts'
 import {
   RADIUS_CORE_API_EVENT_CHANNEL,
@@ -793,6 +793,7 @@ export function installRadiusCoreSurfaceBrowserShellShim(): void {
     dismissResumeWarning: (request: unknown) => requestOne(client, 'agent.dismissResumeWarning', request),
     connectAuth: (request: unknown) => requestOne(client, 'agent.connectAuth', request),
     getSubagents: (request: unknown) => requestOne(client, 'agent.getSubagents', request),
+    inspector: (request: unknown) => requestOne(client, 'agent.inspector', request),
     sendSubagentMessage: (request: unknown) => requestOne(client, 'agent.sendSubagentMessage', request),
     getBackgroundTasks: (request: unknown) => requestOne(client, 'agent.getBackgroundTasks', request),
     stopBackgroundTask: (request: unknown) => requestOne(client, 'agent.stopBackgroundTask', request),
@@ -809,6 +810,7 @@ export function installRadiusCoreSurfaceBrowserShellShim(): void {
       client.subscribe('agent.turnStarted', [], callback),
     onBackgroundTasksChanged: (callback: (payload: unknown) => void) =>
       client.subscribe('agent.backgroundTasksChanged', [], callback),
+    onInspectorOpen: (callback: (payload: unknown) => void) => client.subscribe('agent.inspectorOpen', [], callback),
   }
 
   const projectGitState = createSnapshotState(
@@ -1032,10 +1034,10 @@ export function installRadiusCoreSurfaceBrowserShellShim(): void {
   const existingBrowserShell = root.browserShell ?? {}
   root.browserShell = {
     ...existingBrowserShell,
-    dialogPlayground: existingBrowserShell.dialogPlayground ?? {
+    dialogPlayground: existingBrowserShell.dialogPlayground ?? ({
       show: (request: DialogPlaygroundRequest) => requestOne<DialogPlaygroundResult>(client, 'dialogPlayground.show', request),
       cancel: () => requestOne<boolean>(client, 'dialogPlayground.cancel', {}),
-    },
+    } satisfies DialogPlaygroundPageApi),
     getSettingsPreferences: existingBrowserShell.getSettingsPreferences ?? settingsApi.getPreferences,
     updateSettingsPreferences: existingBrowserShell.updateSettingsPreferences ?? settingsApi.updatePreferences,
     onSettingsPreferencesUpdated: existingBrowserShell.onSettingsPreferencesUpdated ?? settingsApi.onPreferencesUpdated,
